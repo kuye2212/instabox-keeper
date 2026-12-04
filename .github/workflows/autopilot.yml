@@ -60,7 +60,7 @@ jobs:
           MACHINE_NAME_BO2: 'bo2'
           # ---- 行为 ----
           # '1' = 到时间主动暂停（见文件头合规说明）；'0' = 只唤醒
-          PAUSE_ENABLED: '1'
+          PAUSE_ENABLED: '0'
           # 距 maxRun 还剩多少分钟时暂停（留余量，避免与平台强制挂起撞车）
           PAUSE_BEFORE_MIN: '10'
           # 暂停后至少保持多少分钟再恢复
