@@ -32,6 +32,10 @@ ROTATE_HOLD_SEC="${ROTATE_HOLD_SEC:-10}"
 # 1800 秒 = 3 倍余量。
 LEASE_TTL="${LEASE_TTL:-1800}"
 LEASE_NAME="${LEASE_NAME:-keepalive}"
+# 设为 1 = 只做「机器停了就拉起」，不续租、不轮转。
+# 免费版条款 2(e)(ii) 禁止在沙箱外续 activity lease、以及 suspend→resume 重置
+# 运行时；但机器已经被平台暂停之后再从外面叫醒，是文档支持的正式操作。
+WAKE_ONLY="${WAKE_ONLY:-0}"
 
 # 兼容旧参数：如果显式给了 RUN_MINUTES，就仍然按它走
 LEGACY_RUN_MINUTES="${RUN_MINUTES:-}"
@@ -124,7 +128,7 @@ PY
 }
 
 now="$(date -u +%s)"
-echo "now=$(date -u +%FT%TZ) lease_ttl=${LEASE_TTL}s margin=${ROTATE_MARGIN_MIN}m"
+echo "now=$(date -u +%FT%TZ) lease_ttl=${LEASE_TTL}s margin=${ROTATE_MARGIN_MIN}m wake_only=${WAKE_ONLY}"
 
 call GET "/v1/machines/$MACHINE_ID"
 body="$API_BODY"
@@ -163,22 +167,36 @@ if [ -n "$cd_epoch" ] && [ "$now" -lt "$cd_epoch" ]; then
 fi
 
 if [ "$state" = "running" ]; then
-  renew_lease
+  if [ "$WAKE_ONLY" = "1" ]; then
+    echo "机器在运行；WAKE_ONLY=1，不续租"
+  else
+    renew_lease
+  fi
 fi
 
 case "$state" in
   running|active|started)
+    # WAKE_ONLY：运行中什么都不做，绝不主动 suspend→resume 轮转
+    if [ "$WAKE_ONLY" = "1" ]; then
+      echo "机器在运行，不干预（WAKE_ONLY=1）"
+      exit 0
+    fi
     ;;
   suspended|stopped|hibernated|paused|off)
     [ "$in_cooldown" = "1" ] && exit 0
     echo "机器处于 $state，冷却已过 → 拉起"
-    call POST "/v1/machines/$MACHINE_ID/start"
+    # 优先 wake（专为「自己空闲暂停」的机器设计），失败再 start
+    call POST "/v1/machines/$MACHINE_ID/wake"
+    if [ "$API_CODE" != "200" ] && [ "$API_CODE" != "202" ]; then
+      echo "wake 未被接受 http=$API_CODE，改用 start"
+      call POST "/v1/machines/$MACHINE_ID/start"
+    fi
     if [ "$API_CODE" = "200" ] || [ "$API_CODE" = "202" ]; then
-      echo "start 已下发"
+      echo "唤醒已下发 http=$API_CODE"
       save_state lastStart "$now"
       exit 0
     fi
-    echo "::warning::start 失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 300)"
+    echo "::warning::唤醒失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 300)"
     exit 0
     ;;
   starting|pending|provisioning|stopping|rebooting|restarting)

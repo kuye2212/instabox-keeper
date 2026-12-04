@@ -1,14 +1,22 @@
 name: instabox-keeper
 
-# InstaBox 机器的「保活 + 定时轮转」。
+# InstaBox 机器的守护。
 #
-# 保活：每次跑都续一个 activity lease（默认 1800 秒），平台就不会因为
-#       「闲置 30 分钟」把机器挂起。
-# 轮转：连续运行接近平台上限时（上限从 API 现取，免费号实测 120 分钟），
-#       主动 suspend→resume 把计时清零，避开平台的强制挂起和 60~135 分钟冷却。
+# 当前是「只唤醒」模式（WAKE_ONLY=1，2026-12-04 起）：
+#   机器已经因为空闲被平台暂停、且冷却已过时，从外部唤醒一次。
+#   不续 activity lease，也不主动 suspend→resume 轮转 —— 这两件事在免费版
+#   违反条款 2(e)(ii)：
+#     「generate artificial activity, such as scheduled pings, activity leases
+#      renewed from outside the Sandbox, or busy loops, to keep a Sandbox from
+#      pausing after inactivity, or pause and resume a Sandbox to reset its
+#      maximum runtime」
+#   机器被平台暂停之后再叫醒它不在禁止之列：文档把 wake 列为正式功能，
+#   且唤醒不计入计划的 included starts。
 #
-# 注意 GitHub 的 cron 不准（高峰延迟几分钟到十几分钟），lease 的 1800 秒
-# 就是留给这个抖动的。cron-job.org 的 dispatch 是同一支 workflow，两条互不冲突。
+# 改回「保活 + 轮转」：把下面的 WAKE_ONLY 改成 '0' 即可，其余参数原样保留。
+#
+# 注意 GitHub 的 cron 不准（高峰延迟几分钟到十几分钟）。只唤醒模式下晚几分钟
+# 无妨；cron-job.org 的 dispatch 是同一支 workflow，两条互不冲突。
 
 on:
   schedule:
@@ -34,10 +42,11 @@ jobs:
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
           MACHINE_ID: ${{ vars.INSTABOX_MACHINE_ID || 'm_agqz4ap54cjvki6u35bkkdauka' }}
-          # 真实连续运行上限 120 分钟。API 的 maxRunMinutes 是阶梯值
-          # （实测 120 -> 150 -> 480），但执行上限仍是 120，按 480 算会直接撞线。
+          # 只唤醒模式：不续 activity lease、不 suspend→resume 轮转。
+          # 免费版条款 2(e)(ii) 禁止那两件事；机器被平台暂停后再从外部叫醒是允许的。
+          WAKE_ONLY: '1'
+          # 以下三项在 WAKE_ONLY=1 时不再生效，保留是为了随时能改回 '0'
           MAX_RUN_MINUTES: '120'
-          # 留 15 分钟余量 -> 105 分钟轮转
           ROTATE_MARGIN_MIN: '15'
           LEASE_TTL: '1800'
         run: bash keeper.sh
