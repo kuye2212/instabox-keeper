@@ -1,4 +1,4 @@
-# instabox-keeper
+# autopilot
 
 用 GitHub Actions 给 InstaBox 机器做**保活 + 定时轮转**。
 
@@ -64,11 +64,11 @@ runner 只做一件事——出站访问 `api.instabox.sh`。
 **建议用 public 仓库**，原因见下面「费用」。把本目录整个推上去即可：
 
 ```bash
-cd instabox-keeper
+cd autopilot
 git init -b main
 git add -A
 git commit -m "init"
-gh repo create instabox-keeper --public --source=. --push
+gh repo create autopilot --public --source=. --push
 ```
 
 ### 2. 加两个配置
@@ -84,7 +84,7 @@ gh variable set INSTABOX_MACHINE_ID
 ### 3. 手动跑一次验证
 
 ```bash
-gh workflow run instabox-keeper.yml
+gh workflow run autopilot.yml
 gh run watch
 ```
 
@@ -267,8 +267,8 @@ PY_BIN=$(command -v python3) bash test/run_test.sh
 ## 文件
 
 ```
-keeper.sh                          # 全部逻辑
-.github/workflows/instabox-keeper.yml
+autopilot.sh                       # 全部逻辑
+.github/workflows/autopilot.yml
 test/mock_instabox.py              # 假 API
 test/run_test.sh                   # 15 条断言
 ```

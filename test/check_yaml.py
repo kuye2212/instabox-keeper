@@ -1,6 +1,6 @@
 import yaml
 
-p = r"D:\Downloads\instabox-keeper\.github\workflows\instabox-keeper.yml"
+p = r"D:\Downloads\autopilot\.github\workflows\autopilot.yml"
 d = yaml.safe_load(open(p, encoding="utf-8"))
 
 trig = d.get(True) or d.get("on")

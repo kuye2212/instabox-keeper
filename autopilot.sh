@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# keeper.sh — InstaBox 机器的保活 + 定时轮转
+# autopilot.sh — InstaBox 机器的守护（当前为只唤醒模式）
 #
 # 由 GitHub Actions 每 10 分钟调用一次（cron-job.org 也可以 dispatch 同一支 workflow）。
-# 每次调用按顺序做三件事：
 #
-#   0. 续 activity lease —— 这步才是「保活」：只要租约还有效，平台就不会因为
-#      「闲置 30 分钟」把机器挂起。以前没有这一步，所以机器每闲半小时就真挂一次，
-#      全靠下一次 Actions 来捞（实测平均停机 8.8 分钟）。
-#   1. 该轮转就轮转 —— 连续运行快到上限时，主动 suspend → resume 把计时清零。
-#      免费机真实上限是 120 分钟（社区多个项目实测确认），用 MAX_RUN_MINUTES 显式指定。
-#      不能直接用 API 的 maxRunMinutes：它是「阶梯值」，会依次报 120 → 150 → 480，
-#      但那只是上报值的爬升，到 120 分钟照样强制挂起。按 480 算会直接撞线进冷却。
-#   2. 兜底拉起 —— 机器真的已经停了（冷却已过），start 拉回来。
+# === WAKE_ONLY=1（当前默认）===
+#   只在机器**已经停了**、且平台冷却已过时，从外部唤醒一次。
+#   running 状态直接退出：不续 activity lease，也不主动 suspend→resume 轮转。
+#
+#   为什么：InstaBox 免费版条款 2(e)(ii) 禁止「在沙箱外续 activity lease」和
+#   「suspend→resume 重置运行时」。机器被平台暂停后再叫醒它不在此列——文档把
+#   wake 列为正式功能，且唤醒不计入计划的 included starts。
+#
+# === WAKE_ONLY=0（旧行为，保留）===
+#   0. 续 activity lease —— 只要租约有效，平台就不会因「闲置 30 分钟」挂机。
+#   1. 到阈值就轮转 —— 主动 suspend → resume 把运行计时清零。
+#      真实上限是 120 分钟（API 报的 maxRunMinutes 是阶梯值，不能直接用）。
+#   2. 兜底拉起 —— 机器真的停了（冷却已过），start 拉回来。
 #
 # 状态记在 state.json（workflow 自动提交回仓库），因为 runner 每次都是全新环境。
 

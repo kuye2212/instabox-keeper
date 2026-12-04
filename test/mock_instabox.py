@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""本地测试用的假 InstaBox API，只实现 keeper.sh 用到的那几个端点。"""
+"""本地测试用的假 InstaBox API，只实现 autopilot.sh 用到的那几个端点。"""
 import json
 import sys
 import time
