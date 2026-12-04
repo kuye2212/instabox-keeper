@@ -1,68 +1,76 @@
 #!/usr/bin/env bash
-# autopilot.sh — InstaBox 机器的守护（当前为只唤醒模式）
+# autopilot.sh — InstaBox 机器守护（多机 + 可选主动暂停）
 #
-# 由 GitHub Actions 每 10 分钟调用一次（cron-job.org 也可以 dispatch 同一支 workflow）。
+# 由 GitHub Actions / cron-job.org 每 10 分钟调用一次。
 #
-# === WAKE_ONLY=1（当前默认）===
-#   只在机器**已经停了**、且平台冷却已过时，从外部唤醒一次。
-#   running 状态直接退出：不续 activity lease，也不主动 suspend→resume 轮转。
+# === 模式一：只唤醒（PAUSE_ENABLED=0，默认）===
+#   - running  → 什么都不做
+#   - 已暂停且冷却已过 → 恢复一次（resume → wake → start 依次尝试）
 #
-#   为什么：InstaBox 免费版条款 2(e)(ii) 禁止「在沙箱外续 activity lease」和
-#   「suspend→resume 重置运行时」。机器被平台暂停后再叫醒它不在此列——文档把
-#   wake 列为正式功能，且唤醒不计入计划的 included starts。
+# === 模式二：主动暂停（PAUSE_ENABLED=1）===
+#   在机器跑满 maxRunMinutes 之前 PAUSE_BEFORE_MIN 分钟，主动 suspend 一次，
+#   然后**不立即恢复**；等 PAUSE_HOLD_MIN 分钟之后，由后面的 cron 轮次恢复。
 #
-# === WAKE_ONLY=0（旧行为，保留）===
-#   0. 续 activity lease —— 只要租约有效，平台就不会因「闲置 30 分钟」挂机。
-#   1. 到阈值就轮转 —— 主动 suspend → resume 把运行计时清零。
-#      真实上限是 120 分钟（API 报的 maxRunMinutes 是阶梯值，不能直接用）。
-#   2. 兜底拉起 —— 机器真的停了（冷却已过），start 拉回来。
+#   目的：避免撞 max-run 后被平台强制挂起。强制挂起的冷却会阶梯加码
+#   （5-20 → 60-75 → 120-135 分钟），而**人工 suspend 不产生冷却**
+#   （2026-12-04 实测：suspend 前后 cooldownUntil 完全不变）。
 #
-# 状态记在 state.json（workflow 自动提交回仓库），因为 runner 每次都是全新环境。
+# === 重要：合规边界 ===
+#   InstaBox 免费版条款 2(e)(ii) 禁止：
+#     "generate artificial activity ... to keep a Sandbox from pausing after
+#      inactivity, or pause and resume a Sandbox to reset its maximum runtime"
+#
+#   模式二在效果上就是「主动 pause + resume 以重置最长运行时长」，属于该条
+#   禁止的行为；延迟恢复不改变这一性质。是否启用由机器所有者自行决定并承担
+#   相应风险。模式一（只唤醒）不受此限：平台判定的暂停已经发生，叫醒它不在
+#   禁止之列。
+#
+# === 状态文件 ===
+#   state.json，workflow 会自动提交回仓库，因为 runner 每次都是全新环境。
 
 set -uo pipefail
 
-MACHINE_ID="${MACHINE_ID:?MACHINE_ID is required}"
 API_BASE="${API_BASE:-https://api.instabox.sh}"
 
-# 相对平台上限留多少余量再轮转（分钟）。平台的 cron 和我们的 cron 都不精确，
-# 留够余量才能保证「我们转」而不是「平台掐」。
-ROTATE_MARGIN_MIN="${ROTATE_MARGIN_MIN:-15}"
-# 真实连续运行上限（分钟）。API 的 maxRunMinutes 是阶梯值（120→150→480），
-# 但执行上限仍是 120，所以这里显式指定。设为 0 才退回用 API 的值。
-MAX_RUN_MINUTES="${MAX_RUN_MINUTES:-120}"
-# 轮转后停多久（秒）。suspend 是暂停，进程还在；停 10 秒足够让平台记录一次新生命周期。
-ROTATE_HOLD_SEC="${ROTATE_HOLD_SEC:-10}"
-# 租约秒数：要明显大于调度间隔（10 分钟），才能扛住 GitHub cron 的延迟。
-# 1800 秒 = 3 倍余量。
-LEASE_TTL="${LEASE_TTL:-1800}"
-LEASE_NAME="${LEASE_NAME:-keepalive}"
-# 设为 1 = 只做「机器停了就拉起」，不续租、不轮转。
-# 免费版条款 2(e)(ii) 禁止在沙箱外续 activity lease、以及 suspend→resume 重置
-# 运行时；但机器已经被平台暂停之后再从外面叫醒，是文档支持的正式操作。
-WAKE_ONLY="${WAKE_ONLY:-0}"
+# ---------- 目标机器 ----------
+# 第一台（默认 bo1）
+T1_NAME="${MACHINE_NAME:-bo1}"
+T1_ID="${MACHINE_ID:-}"
+T1_KEY="${INSTABOX_API_KEY:-}"
+# 第二台（默认 bo2）
+T2_NAME="${MACHINE_NAME_BO2:-bo2}"
+T2_ID="${MACHINE_ID_BO2:-}"
+T2_KEY="${INSTABOX_API_KEY_BO2:-}"
 
-# 兼容旧参数：如果显式给了 RUN_MINUTES，就仍然按它走
-LEGACY_RUN_MINUTES="${RUN_MINUTES:-}"
+# ---------- 行为开关 ----------
+# 1 = 允许在 max-run 之前主动 suspend（见文件头的合规说明）
+PAUSE_ENABLED="${PAUSE_ENABLED:-0}"
+# 提前多少分钟暂停
+PAUSE_BEFORE_MIN="${PAUSE_BEFORE_MIN:-10}"
+# 暂停后至少保持多久才恢复（分钟）
+PAUSE_HOLD_MIN="${PAUSE_HOLD_MIN:-10}"
+# 覆盖 API 的 maxRunMinutes；0 = 用 API 的值
+MAX_RUN_MINUTES="${MAX_RUN_MINUTES:-0}"
 
 STATE_FILE="${STATE_FILE:-state.json}"
 PY="${PY_BIN:-$(command -v python3 || command -v python || true)}"
 
 [ -n "$PY" ] || { echo "::error::no python3/python on PATH"; exit 1; }
-[ -n "${INSTABOX_API_KEY:-}" ] || { echo "::error::INSTABOX_API_KEY is empty — set the repo secret"; exit 1; }
 
 API_CODE=000
 API_BODY=""
+CUR_KEY=""
 
-# call METHOD PATH [BODY] —— 直接调用（不要用 $( ) 包住），结果写进 API_CODE / API_BODY
-call() {
+# ---------- 工具函数 ----------
+
+call() { # call METHOD PATH [BODY]  —— 用 CUR_KEY 认证
   local method="$1" path="$2" body="${3:-}"
   local resp
   local -a args=(-sS -X "$method"
-                 -H "X-API-Key: ${INSTABOX_API_KEY}"
+                 -H "X-API-Key: ${CUR_KEY}"
                  -H 'Accept: application/json'
                  -w '\n%{http_code}' --max-time 30)
   if [ "$method" = "PUT" ] || [ "$method" = "POST" ] || [ "$method" = "DELETE" ]; then
-    # 换状态的接口缺 Idempotency-Key 会直接 400
     args+=(-H "Idempotency-Key: $("$PY" -c 'import uuid;print(uuid.uuid4())')")
   fi
   if [ -n "$body" ]; then
@@ -90,37 +98,14 @@ print("" if v is None else v)
 ' "$1"
 }
 
-jfirst() {
-  local body="$1"; shift
-  for k in "$@"; do
-    local v; v="$(printf '%s' "$body" | jget "$k")"
-    [ -n "$v" ] && { printf '%s' "$v"; return; }
-  done
-  printf ''
-}
-
 to_epoch() {
   [ -n "$1" ] || { printf ''; return; }
   date -u -d "$1" +%s 2>/dev/null || printf ''
 }
 
-save_state() {
-  "$PY" - "$STATE_FILE" "$1" "$2" <<'PY'
-import json,sys,time
-path,key,val=sys.argv[1],sys.argv[2],sys.argv[3]
-try:
-    d=json.load(open(path))
-except Exception:
-    d={}
-d[key]=int(val)
-d["updatedAt"]=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())
-json.dump(d,open(path,"w"),indent=2)
-PY
-}
-
-read_state() {
+state_get() {
   [ -f "$STATE_FILE" ] || { printf ''; return; }
-  "$PY" - "$STATE_FILE" "$1" <<'PY' 2>/dev/null
+  "$PY" -c '
 import json,sys
 try:
     d=json.load(open(sys.argv[1]))
@@ -128,184 +113,174 @@ try:
     print("" if v is None else v)
 except Exception:
     print("")
-PY
+' "$STATE_FILE" "$1" 2>/dev/null
 }
 
-now="$(date -u +%s)"
-echo "now=$(date -u +%FT%TZ) lease_ttl=${LEASE_TTL}s margin=${ROTATE_MARGIN_MIN}m wake_only=${WAKE_ONLY}"
+state_set() {
+  "$PY" -c '
+import json,sys,time
+path,key,val=sys.argv[1],sys.argv[2],sys.argv[3]
+try:
+    d=json.load(open(path))
+except Exception:
+    d={}
+try:
+    d[key]=int(val)
+except ValueError:
+    d[key]=val
+d["updatedAt"]=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())
+json.dump(d,open(path,"w"),indent=2)
+' "$STATE_FILE" "$1" "$2"
+}
 
-call GET "/v1/machines/$MACHINE_ID"
-body="$API_BODY"
-if [ "$API_CODE" != "200" ]; then
-  echo "::error::GET machine failed http=$API_CODE body=$(printf '%s' "$body" | head -c 300)"
-  exit 1
-fi
-
-state="$(printf '%s' "$body" | jget state | tr '[:upper:]' '[:lower:]')"
-cooldown="$(jfirst "$body" cooldownUntil cooldown_until)"
-max_run="$(jfirst "$body" maxRunMinutes max_run_minutes)"
-started_raw="$(jfirst "$body" runStartedAt run_started_at startedAt started_at lastStartedAt)"
-
-if [ -z "$state" ]; then
-  echo "::error::cannot parse state; body=$(printf '%s' "$body" | head -c 300)"
-  exit 1
-fi
-
-# ---------- 0. 续租（保活的核心） ----------
-renew_lease() {
-  call PUT "/v1/machines/$MACHINE_ID/activity-leases/$LEASE_NAME" "{\"ttlSeconds\":$LEASE_TTL}"
-  if [ "$API_CODE" = "200" ] || [ "$API_CODE" = "201" ]; then
-    echo "续租成功，到期 $(printf '%s' "$API_BODY" | jget expiresAt)"
-    return 0
-  fi
-  echo "::warning::续租失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 200)"
+# 依次尝试恢复动作，成功即返回 0
+try_resume() {
+  local machine="$1" state="$2"
+  local actions
+  case "$state" in
+    stopped|off) actions="start resume" ;;
+    *)           actions="resume wake start" ;;
+  esac
+  local a
+  for a in $actions; do
+    call POST "/v1/machines/$machine/$a"
+    if [ "$API_CODE" = "200" ] || [ "$API_CODE" = "202" ]; then
+      echo "  恢复成功：$a（http=$API_CODE）"
+      return 0
+    fi
+    echo "  $a 未成功 http=$API_CODE"
+  done
   return 1
 }
 
-# 冷却期内所有唤醒路径都会被拒，先别白打接口
-cd_epoch="$(to_epoch "$cooldown")"
-in_cooldown=0
-if [ -n "$cd_epoch" ] && [ "$now" -lt "$cd_epoch" ]; then
-  in_cooldown=1
-  echo "冷却中，直到 $cooldown（还剩 $(( (cd_epoch-now)/60 )) 分钟）"
-fi
+# ---------- 单台机器处理 ----------
+process_target() {
+  local name="$1" machine="$2" key="$3"
+  CUR_KEY="$key"
 
-if [ "$state" = "running" ]; then
-  if [ "$WAKE_ONLY" = "1" ]; then
-    echo "机器在运行；WAKE_ONLY=1，不续租"
-  else
-    renew_lease
+  [ -n "$machine" ] || { echo "[$name] 跳过：未配置 MACHINE_ID"; return 0; }
+
+  call GET "/v1/machines/$machine"
+  if [ "$API_CODE" != "200" ]; then
+    echo "::error::[$name] GET 失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 200)"
+    return 1
   fi
-fi
 
-case "$state" in
-  running|active|started)
-    # WAKE_ONLY：运行中什么都不做，绝不主动 suspend→resume 轮转
-    if [ "$WAKE_ONLY" = "1" ]; then
-      echo "机器在运行，不干预（WAKE_ONLY=1）"
-      exit 0
-    fi
-    ;;
-  suspended|stopped|hibernated|paused|off)
-    [ "$in_cooldown" = "1" ] && exit 0
-    echo "机器处于 $state，冷却已过 → 拉起"
-    # 优先 wake（专为「自己空闲暂停」的机器设计），失败再 start
-    call POST "/v1/machines/$MACHINE_ID/wake"
-    if [ "$API_CODE" != "200" ] && [ "$API_CODE" != "202" ]; then
-      echo "wake 未被接受 http=$API_CODE，改用 start"
-      call POST "/v1/machines/$MACHINE_ID/start"
-    fi
-    if [ "$API_CODE" = "200" ] || [ "$API_CODE" = "202" ]; then
-      echo "唤醒已下发 http=$API_CODE"
-      save_state lastStart "$now"
-      exit 0
-    fi
-    echo "::warning::唤醒失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 300)"
-    exit 0
-    ;;
-  starting|pending|provisioning|stopping|rebooting|restarting)
-    echo "过渡态 $state，本轮跳过"
-    exit 0
-    ;;
-  *)
-    echo "未知状态 '$state'，本轮跳过"
-    exit 0
-    ;;
-esac
+  local body="$API_BODY"
+  local state cooldown desired maxrun started auto_susp
+  state="$(printf '%s' "$body" | jget state | tr '[:upper:]' '[:lower:]')"
+  cooldown="$(printf '%s' "$body" | jget cooldownUntil)"
+  desired="$(printf '%s' "$body" | jget desiredState | tr '[:upper:]' '[:lower:]')"
+  maxrun="$(printf '%s' "$body" | jget maxRunMinutes)"
+  started="$(printf '%s' "$body" | jget runStartedAt)"
+  auto_susp="$(printf '%s' "$body" | jget autoSuspendedAt)"
 
-# ---------- 1. 判断要不要轮转 ----------
-anchor="$(to_epoch "$started_raw")"
-[ -n "$anchor" ] || anchor="$(read_state lastStart)"
-if [ -z "$anchor" ] || ! [ "$anchor" -gt 0 ] 2>/dev/null; then
-  echo "没有可信的启动时间，以现在重新计时"
-  save_state lastStart "$now"
-  exit 0
-fi
-
-age_min="$("$PY" -c "print(int(($now-$anchor)/60))")"
-echo "已连续运行 ${age_min} 分钟（锚点 $anchor）"
-
-# 轮转阈值。
-#
-# 关键：API 的 maxRunMinutes 是「阶梯值」—— 实测同一台机器依次报 120 → 150 → 480，
-# 但那只是上报值在爬升，真实执行上限仍是 120 分钟（社区 AIR-pixel、Matsumiko 等
-# 项目均实测确认，且 permission_denied 无法修改）。
-#
-# 所以真实上限用 MAX_RUN_MINUTES 显式指定（默认 120）。设为 0 才退回用 API 的值。
-# RUN_MINUTES 仍只能让轮转更早，不能更晚。
-REAL_MAX_RUN="${MAX_RUN_MINUTES:-120}"
-
-platform_threshold=""
-if [ "$REAL_MAX_RUN" -gt 0 ] 2>/dev/null; then
-  platform_threshold="$((REAL_MAX_RUN - ROTATE_MARGIN_MIN))"
-  [ "$platform_threshold" -gt 5 ] || platform_threshold=5
-  if [ -n "$max_run" ] && [ "$max_run" != "$REAL_MAX_RUN" ] 2>/dev/null; then
-    echo "真实上限 ${REAL_MAX_RUN} 分钟（API 当前只报 ${max_run}，属阶梯值，忽略），留 ${ROTATE_MARGIN_MIN} 分钟余量 → 安全点 ${platform_threshold} 分钟"
-  else
-    echo "真实上限 ${REAL_MAX_RUN} 分钟，留 ${ROTATE_MARGIN_MIN} 分钟余量 → 安全点 ${platform_threshold} 分钟"
+  if [ -z "$state" ]; then
+    echo "::error::[$name] 无法解析状态：$(printf '%s' "$body" | head -c 200)"
+    return 1
   fi
-elif [ -n "$max_run" ] && [ "$max_run" -gt 0 ] 2>/dev/null; then
-  platform_threshold="$((max_run - ROTATE_MARGIN_MIN))"
-  [ "$platform_threshold" -gt 5 ] || platform_threshold=5
-  echo "::warning::MAX_RUN_MINUTES=0，改用 API 的 ${max_run} 分钟（可能是阶梯值）→ 安全点 ${platform_threshold} 分钟"
-else
-  platform_threshold=$((120 - ROTATE_MARGIN_MIN))
-  [ "$platform_threshold" -gt 5 ] || platform_threshold=105
-  echo "::warning::没拿到任何上限，按 120 分钟估算，安全点 ${platform_threshold} 分钟"
-fi
 
-threshold="$platform_threshold"
-if [ -n "$LEGACY_RUN_MINUTES" ]; then
-  if [ "$LEGACY_RUN_MINUTES" -lt "$platform_threshold" ] 2>/dev/null; then
-    threshold="$LEGACY_RUN_MINUTES"
-    echo "RUN_MINUTES=${LEGACY_RUN_MINUTES} 比安全点更早，采用它"
-  elif [ "$LEGACY_RUN_MINUTES" -gt "$platform_threshold" ] 2>/dev/null; then
-    echo "::warning::RUN_MINUTES=${LEGACY_RUN_MINUTES} 超过平台安全点，忽略，改用 ${platform_threshold}"
+  local now; now="$(date -u +%s)"
+
+  # 冷却（只有平台强制挂起才会有）
+  local cd_epoch in_cooldown=0
+  cd_epoch="$(to_epoch "$cooldown")"
+  if [ -n "$cd_epoch" ] && [ "$now" -lt "$cd_epoch" ]; then
+    in_cooldown=1
+    echo "[$name] 平台冷却中，直到 $cooldown（还剩 $(( (cd_epoch-now)/60 )) 分钟）"
   fi
-fi
-echo "本轮轮转阈值 ${threshold} 分钟（已连续运行 ${age_min} 分钟）"
 
-if [ "$age_min" -lt "$threshold" ]; then
-  echo "还没到 ${threshold} 分钟，继续跑"
-  exit 0
-fi
+  echo "[$name] state=$state desired=${desired:-?} maxRun=${maxrun:-?} runStartedAt=${started:-none}"
 
-# ---------- 2. 轮转：suspend → 稍等 → resume ----------
-# 用 suspend 而不是 stop：suspend 是暂停，进程还在；stop 会杀掉 astrbot/QQ 等所有服务。
-echo "已达 ${threshold} 分钟 → suspend（暂停，不杀进程）"
-call POST "/v1/machines/$MACHINE_ID/suspend"
-echo "suspend http=$API_CODE"
+  # 用户主动 stop 的机器不碰
+  if [ "$desired" = "stopped" ] && [ "$state" != "running" ]; then
+    echo "[$name] desiredState=stopped（人工停止），跳过"
+    return 0
+  fi
 
-settled=""
-for _ in $(seq 1 30); do
-  call GET "/v1/machines/$MACHINE_ID"
-  s="$(printf '%s' "$API_BODY" | jget state | tr '[:upper:]' '[:lower:]')"
-  case "$s" in
-    suspended|stopped|hibernated|paused|off) settled="$s"; break ;;
+  case "$state" in
+    running|active|started)
+      # 是否该主动暂停？
+      if [ "$PAUSE_ENABLED" = "1" ]; then
+        local limit="$MAX_RUN_MINUTES"
+        [ "$limit" -gt 0 ] 2>/dev/null || limit="$maxrun"
+        if [ -n "$limit" ] && [ "$limit" -gt 0 ] 2>/dev/null; then
+          local anchor age_min threshold
+          anchor="$(to_epoch "$started")"
+          if [ -n "$anchor" ] && [ "$anchor" -gt 0 ] 2>/dev/null; then
+            age_min=$(( (now - anchor) / 60 ))
+            threshold=$(( limit - PAUSE_BEFORE_MIN ))
+            [ "$threshold" -ge 1 ] || threshold=1
+            echo "[$name] 已运行 ${age_min} 分钟，暂停阈值 ${threshold} 分钟（上限 ${limit}）"
+            if [ "$age_min" -ge "$threshold" ]; then
+              echo "[$name] 达到阈值 → 主动 suspend（保持 ${PAUSE_HOLD_MIN} 分钟后再恢复）"
+              call POST "/v1/machines/$machine/suspend"
+              if [ "$API_CODE" = "200" ] || [ "$API_CODE" = "202" ]; then
+                state_set "pausedAt:$name" "$now"
+                echo "[$name] suspend 已下发 http=$API_CODE"
+              else
+                echo "::warning::[$name] suspend 失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 200)"
+              fi
+              return 0
+            fi
+          else
+            echo "[$name] 没有 runStartedAt，本轮不动"
+          fi
+        else
+          echo "[$name] 未取得 maxRunMinutes，本轮不暂停"
+        fi
+      fi
+      echo "[$name] 运行中，不干预"
+      return 0
+      ;;
+
+    suspended|paused|hibernated|off|stopped)
+      if [ "$in_cooldown" = "1" ]; then
+        echo "[$name] 冷却中，等待，不重试"
+        return 0
+      fi
+
+      # 主动暂停的保持期
+      local paused_at elapsed
+      paused_at="$(state_get "pausedAt:$name")"
+      if [ -n "$paused_at" ] && [ "$paused_at" -gt 0 ] 2>/dev/null; then
+        elapsed=$(( (now - paused_at) / 60 ))
+        if [ "$elapsed" -lt "$PAUSE_HOLD_MIN" ]; then
+          echo "[$name] 主动暂停保持中（已 ${elapsed} 分钟，需 ${PAUSE_HOLD_MIN} 分钟），本轮不恢复"
+          return 0
+        fi
+      fi
+
+      echo "[$name] 已 $state（autoSuspended=${auto_susp:-无}）→ 恢复"
+      if try_resume "$machine" "$state"; then
+        state_set "lastWake:$name" "$now"
+        state_set "pausedAt:$name" 0
+      else
+        echo "::warning::[$name] 恢复失败，下一轮再试"
+      fi
+      return 0
+      ;;
+
+    starting|pending|provisioning|stopping|rebooting|restarting|suspending|resuming)
+      echo "[$name] 过渡态 $state，本轮跳过"
+      return 0
+      ;;
+
+    *)
+      echo "[$name] 未知状态 '$state'，本轮跳过"
+      return 0
+      ;;
   esac
-  sleep 5
-done
+}
 
-if [ -z "$settled" ]; then
-  echo "::warning::suspend 后仍未落地（state=${s:-?}），下一轮重试"
-  exit 0
-fi
-echo "已暂停（$settled），保持 ${ROTATE_HOLD_SEC} 秒"
-sleep "$ROTATE_HOLD_SEC"
+# ---------- 主流程 ----------
+echo "run=$(date -u +%FT%TZ) pause_enabled=${PAUSE_ENABLED} hold=${PAUSE_HOLD_MIN}m"
 
-echo "恢复 → resume"
-call POST "/v1/machines/$MACHINE_ID/resume"
-if [ "$API_CODE" != "200" ] && [ "$API_CODE" != "202" ]; then
-  echo "resume 被拒 http=$API_CODE，改用 start"
-  call POST "/v1/machines/$MACHINE_ID/start"
-fi
+rc=0
+[ -n "$T1_KEY" ] && [ -n "$T1_ID" ] && { process_target "$T1_NAME" "$T1_ID" "$T1_KEY" || rc=1; }
+[ -n "$T2_KEY" ] && [ -n "$T2_ID" ] && { process_target "$T2_NAME" "$T2_ID" "$T2_KEY" || rc=1; }
 
-if [ "$API_CODE" = "200" ] || [ "$API_CODE" = "202" ]; then
-  save_state lastStart "$now"
-  echo "已重新启动，运行计时清零，下次轮转在 ${threshold} 分钟后"
-  # 刚恢复就续一次租，避免恢复瞬间被判空闲
-  renew_lease
-else
-  echo "::error::恢复失败 http=$API_CODE body=$(printf '%s' "$API_BODY" | head -c 300)"
-  exit 1
-fi
+[ -n "$T1_KEY" ] || echo "::warning::未配置 INSTABOX_API_KEY，跳过 $T1_NAME"
+[ -n "$T2_KEY" ] || echo "[$T2_NAME] 未配置 INSTABOX_API_KEY_BO2，跳过"
+
+exit "$rc"

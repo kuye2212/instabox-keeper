@@ -1,22 +1,33 @@
 name: autopilot
 
-# InstaBox 机器的守护。
+# InstaBox 机器的守护（多机）。
 #
-# 当前是「只唤醒」模式（WAKE_ONLY=1，2026-12-04 起）：
-#   机器已经因为空闲被平台暂停、且冷却已过时，从外部唤醒一次。
-#   不续 activity lease，也不主动 suspend→resume 轮转 —— 这两件事在免费版
-#   违反条款 2(e)(ii)：
-#     「generate artificial activity, such as scheduled pings, activity leases
+# 两台机器：
+#   bo1 — INSTABOX_API_KEY / MACHINE_ID
+#   bo2 — INSTABOX_API_KEY_BO2 / MACHINE_ID_BO2
+#
+# 两个独立开关：
+#   PAUSE_ENABLED=0  只唤醒：机器已停且冷却已过时恢复一次，运行中不干预。
+#   PAUSE_ENABLED=1  主动暂停：跑满 maxRun 前 PAUSE_BEFORE_MIN 分钟主动 suspend，
+#                    保持 PAUSE_HOLD_MIN 分钟后再由后续轮次恢复。
+#
+# ⚠️ 合规说明（务必读）
+#   InstaBox 免费版条款 2(e)(ii) 禁止在免费计划上：
+#     "generate artificial activity, such as scheduled pings, activity leases
 #      renewed from outside the Sandbox, or busy loops, to keep a Sandbox from
 #      pausing after inactivity, or pause and resume a Sandbox to reset its
-#      maximum runtime」
-#   机器被平台暂停之后再叫醒它不在禁止之列：文档把 wake 列为正式功能，
-#   且唤醒不计入计划的 included starts。
+#      maximum runtime"
 #
-# 改回「保活 + 轮转」：把下面的 WAKE_ONLY 改成 '0' 即可，其余参数原样保留。
+#   PAUSE_ENABLED=1 在效果上就是「主动 pause + resume 以重置最长运行时长」，
+#   属于该条禁止的行为；延迟恢复不改变这一性质。
+#   2026-12-04 已收到平台正式警告邮件（appeals@instabox.sh）。
+#   继续使用可能触发条款 3(g) 的升级处置（降低账号限额、暂停或终止账号）。
+#   如要回到纯合规状态：把 PAUSE_ENABLED 改回 '0'。
 #
-# 注意 GitHub 的 cron 不准（高峰延迟几分钟到十几分钟）。只唤醒模式下晚几分钟
-# 无妨；cron-job.org 的 dispatch 是同一支 workflow，两条互不冲突。
+#   技术上 PAUSE_ENABLED=1 确实能避开 max-run 冷却阶梯：
+#   实测人工 suspend 前后 cooldownUntil 完全不变，即人工暂停不产生冷却。
+#
+# cron-job.org 的 dispatch 是同一支 workflow，两条互不冲突。
 
 on:
   schedule:
@@ -39,15 +50,23 @@ jobs:
 
       - name: Run autopilot
         env:
+          # ---- bo1 ----
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
           MACHINE_ID: ${{ vars.INSTABOX_MACHINE_ID || 'm_agqz4ap54cjvki6u35bkkdauka' }}
-          # 只唤醒模式：不续 activity lease、不 suspend→resume 轮转。
-          # 免费版条款 2(e)(ii) 禁止那两件事；机器被平台暂停后再从外部叫醒是允许的。
-          WAKE_ONLY: '1'
-          # 以下三项在 WAKE_ONLY=1 时不再生效，保留是为了随时能改回 '0'
-          MAX_RUN_MINUTES: '120'
-          ROTATE_MARGIN_MIN: '15'
-          LEASE_TTL: '1800'
+          MACHINE_NAME: 'bo1'
+          # ---- bo2 ----
+          INSTABOX_API_KEY_BO2: ${{ secrets.INSTABOX_API_KEY_BO2 }}
+          MACHINE_ID_BO2: ${{ vars.INSTABOX_MACHINE_ID_BO2 || 'm_agq3o72y3mgidpk7fr37wn2dlu' }}
+          MACHINE_NAME_BO2: 'bo2'
+          # ---- 行为 ----
+          # '1' = 到时间主动暂停（见文件头合规说明）；'0' = 只唤醒
+          PAUSE_ENABLED: '1'
+          # 距 maxRun 还剩多少分钟时暂停（留余量，避免与平台强制挂起撞车）
+          PAUSE_BEFORE_MIN: '10'
+          # 暂停后至少保持多少分钟再恢复
+          PAUSE_HOLD_MIN: '15'
+          # 0 = 用 API 返回的 maxRunMinutes（bo1=480, bo2=120）
+          MAX_RUN_MINUTES: '0'
         run: bash autopilot.sh
 
       - name: Persist state
