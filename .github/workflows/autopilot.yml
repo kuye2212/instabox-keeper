@@ -52,11 +52,11 @@ jobs:
         env:
           # ---- bo1 ----
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
-          MACHINE_ID: ${{ vars.INSTABOX_MACHINE_ID || 'm_agqz4ap54cjvki6u35bkkdauka' }}
+          MACHINE_ID: ${{ vars.INSTABOX_MACHINE_ID }}
           MACHINE_NAME: 'bo1'
           # ---- bo2 ----
           INSTABOX_API_KEY_BO2: ${{ secrets.INSTABOX_API_KEY_BO2 }}
-          MACHINE_ID_BO2: ${{ vars.INSTABOX_MACHINE_ID_BO2 || 'm_agq3o72y3mgidpk7fr37wn2dlu' }}
+          MACHINE_ID_BO2: ${{ vars.INSTABOX_MACHINE_ID_BO2 }}
           MACHINE_NAME_BO2: 'bo2'
           # ---- 行为 ----
           # '1' = 到时间主动暂停（见文件头合规说明）；'0' = 只唤醒
