@@ -35,7 +35,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: autopilot
@@ -69,15 +69,3 @@ jobs:
           MAX_RUN_MINUTES: '0'
         run: bash autopilot.sh
 
-      - name: Persist state
-        if: always()
-        run: |
-          if [ -n "$(git status --porcelain state.json 2>/dev/null)" ]; then
-            git config user.name  "autopilot-bot"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add state.json
-            git commit -m "state: $(date -u +%FT%TZ)"
-            git push
-          else
-            echo "state unchanged"
-          fi
