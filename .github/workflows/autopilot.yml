@@ -35,7 +35,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: autopilot
@@ -52,20 +52,38 @@ jobs:
         env:
           # ---- bo1 ----
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
-          MACHINE_ID: ${{ vars.INSTABOX_MACHINE_ID }}
+          MACHINE_ID: ${{ vars.INSTABOX_MACHINE_ID || 'm_agqz4ap54cjvki6u35bkkdauka' }}
           MACHINE_NAME: 'bo1'
           # ---- bo2 ----
           INSTABOX_API_KEY_BO2: ${{ secrets.INSTABOX_API_KEY_BO2 }}
-          MACHINE_ID_BO2: ${{ vars.INSTABOX_MACHINE_ID_BO2 }}
+          MACHINE_ID_BO2: ${{ vars.INSTABOX_MACHINE_ID_BO2 || 'm_agq3o72y3mgidpk7fr37wn2dlu' }}
           MACHINE_NAME_BO2: 'bo2'
           # ---- 行为 ----
           # '1' = 到时间主动暂停（见文件头合规说明）；'0' = 只唤醒
-          PAUSE_ENABLED: '0'
-          # 距 maxRun 还剩多少分钟时暂停（留余量，避免与平台强制挂起撞车）
-          PAUSE_BEFORE_MIN: '10'
-          # 暂停后至少保持多少分钟再恢复
-          PAUSE_HOLD_MIN: '15'
-          # 0 = 用 API 返回的 maxRunMinutes（bo1=480, bo2=120）
+          # 2026-12-06 启用：实测冷却阶梯 7 → 73 → 120 分钟且永不回落，
+          # 在线率掉到 80%，故改为主动暂停避开 max-run。
+          PAUSE_ENABLED: '1'
+          # 距 maxRun 还剩多少分钟时暂停。留 12 分钟 > cron 的 10 分钟周期，
+          # 保证「我们停」而不是「平台掐」（被平台掐就会吃冷却阶梯）。
+          PAUSE_BEFORE_MIN: '12'
+          # 暂停后至少保持多少分钟再恢复。实测人工 suspend 不产生冷却，
+          # 所以这个值只影响停机时长，不影响阶梯。
+          # 设 8 分钟：下一轮 cron（10 分钟）就会恢复，停机约 10 分钟，
+          # 与现在 idle 暂停的停机时长（2-10 分钟）相当。
+          PAUSE_HOLD_MIN: '8'
+          # 0 = 用 API 返回的 maxRunMinutes（bo1=480 或恢复后 120, bo2=120）
           MAX_RUN_MINUTES: '0'
         run: bash autopilot.sh
 
+      - name: Persist state
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain state.json 2>/dev/null)" ]; then
+            git config user.name  "autopilot-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "state: $(date -u +%FT%TZ)"
+            git push
+          else
+            echo "state unchanged"
+          fi
